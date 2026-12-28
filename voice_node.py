@@ -1,8 +1,10 @@
 """D.U.M.E. voice: hears any sentence and sends what to do on /voice_command.
 
 Example: {"action": "go", "place": "washroom", "text": "Go to the washroom."}
-Actions: go, follow, come, turn around, stop, unknown
-Vosk listens only for "stop" because it's quick. Whisper handles the rest."""
+Actions: go, follow, come, turn around, stop, resume, unknown
+Vosk listens only for "stop" because it's quick, but it gets fooled by normal talking.
+So it stops right away, then Whisper checks. If you were just talking, it sends
+"resume", which means carry on with what you were doing."""
 import json
 import queue
 import re
@@ -24,10 +26,13 @@ QUIET_BLOCKS = 8    # 0.8 seconds of quiet means you finished talking
 MAX_BLOCKS = 100    # cut off after 10 seconds
 
 # Hints so Whisper spells these right. It can still hear places that aren't here.
-PLACES = ("washroom, bathroom, bedroom, kitchen, living room, hallway, door, "
-          "window, table, chair, couch, bed, desk, fridge")
+PLACES = ("washroom, bathroom, bedroom, kitchen, living room, hallway, front door, "
+          "window, table, chair, couch, desk, fridge, turn around, follow me, come here")
+# If "stop" was heard but Whisper wrote at least this many words with no "stop" in them,
+# you were just talking. Anything shorter is unclear, so the robot stays stopped.
+JUST_TALKING = 4
 
-GO = re.compile(r"\b(?:go|drive|move|head|take me|bring me|get me)\b"
+GO = re.compile(r"\b(?:go|goes|drive|move|head|take me|bring me|get me)\b"
                 r"(?: \w+){0,2}? (?:to|into|in|by|near|towards?)"
                 r"(?: (?:the|my|a|an|your|our))? (?P<place>.+)")
 GO_SHORT = re.compile(r"\bgo (?:over )?(?P<place>there|here|home|outside|upstairs|downstairs)\b")
@@ -50,7 +55,9 @@ def understand(text):
         return {"action": "turn around", "place": None}
     found = GO_SHORT.search(t) or GO.search(t)
     if found:
-        place = END.sub("", found["place"]).strip()
+        # if you repeat yourself, keep only the first place
+        place = re.split(r" (?:go|take me|bring me|get me|drive) (?:to|into|in)\b", found["place"])[0]
+        place = END.sub("", place).strip()
         if place and not re.search(r"\b(?:minute|second|bit|while|hour)s?$", place):
             return {"action": "go", "place": place}
     return {"action": "unknown", "place": None}
@@ -87,11 +94,14 @@ class VoiceNode(Node):
         self.get_logger().info("Loading the voice models...")
         SetLogLevel(-1)
         self.stop_ear = KaldiRecognizer(
-            Model(model_name="vosk-model-small-en-us-0.15"), RATE, '["stop", "[unk]"]')
+            Model(model_name="vosk-model-small-en-us-0.15"), RATE,
+            '["stop", "[unk]"]')
         self.whisper = WhisperModel("small.en", device="cpu", compute_type="int8")
         self.for_stop = queue.Queue()
         self.for_whisper = queue.Queue()
         self.last_stop = -10.0
+        self.stopped_at = None      # when the robot was told to stop, or None if it can move
+        self.lock = threading.Lock()
         self.mic = sd.InputStream(samplerate=RATE, blocksize=BLOCK, channels=1,
                                   dtype="float32", callback=self.heard)
         self.mic.start()
@@ -109,6 +119,14 @@ class VoiceNode(Node):
         self.pub.publish(String(data=message))
         self.get_logger().info(f"Sent: {message}")
 
+    def stop(self, text):
+        now = time.monotonic()
+        if now - self.last_stop > 1:     # one "stop" shouldn't print 3 times
+            self.send("stop", None, text)
+        self.last_stop = now
+        if self.stopped_at is None:
+            self.stopped_at = now
+
     def listen_for_stop(self):
         while rclpy.ok():
             block = self.for_stop.get()
@@ -118,29 +136,51 @@ class VoiceNode(Node):
             else:
                 words = json.loads(self.stop_ear.PartialResult()).get("partial", "")
             if "stop" in words.split():
-                now = time.monotonic()
-                if now - self.last_stop > 1:     # one "stop" shouldn't print 3 times
-                    self.send("stop", None, "stop")
-                self.last_stop = now
+                with self.lock:
+                    self.stop("quick stop")
                 self.stop_ear.Reset()
 
     def listen_for_sentences(self):
         for audio in sentences(self.for_whisper.get):
-            # when this sentence began, counting any sound still waiting in line
-            waiting = self.for_whisper.qsize() * BLOCK
-            began = time.monotonic() - (len(audio) + waiting) / RATE
+            # when this sentence began and ended, counting sound still waiting in line
+            ended = time.monotonic() - self.for_whisper.qsize() * BLOCK / RATE
+            began = ended - len(audio) / RATE
             parts, _ = self.whisper.transcribe(audio, beam_size=5, vad_filter=True,
                                                condition_on_previous_text=False,
-                                               hotwords=PLACES)
+                                               hotwords=PLACES,
+                                               temperature=0,       # one try, no slow retries
+                                               max_new_tokens=60)
             text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6)
-            if not text:
-                continue
-            if self.last_stop >= began:      # you said stop after this, so forget it
-                continue
-            result = understand(text)
-            if result["action"] == "stop":
-                self.last_stop = time.monotonic()
-            self.send(result["action"], result["place"], text)
+            if text:
+                with self.lock:
+                    self.decide(text, began, ended)
+
+    def decide(self, text, began, ended):
+        result = understand(text)
+        quick = self.last_stop >= began          # the quick listener heard "stop"
+        if result["action"] == "stop":
+            if quick:
+                self.get_logger().info(f"Stop was real: {text}")
+            else:
+                self.get_logger().info("The quick listener missed this one:")
+                self.stop(text)
+            return
+        if self.last_stop > ended:               # you said stop after this, so forget it
+            self.get_logger().info(f"Ignored, you said stop after: {text}")
+            return
+        if quick and len(text.split()) < JUST_TALKING:
+            self.get_logger().info(f"Not sure, so staying stopped: {text}")
+            return
+        if result["action"] != "unknown":        # a new order, so it can move again
+            self.stopped_at = None
+        elif quick and self.stopped_at is not None and self.stopped_at >= began:
+            # only undo a stop that this sentence caused, never an earlier real one
+            self.stopped_at = None
+            result["action"] = "resume"
+        self.send(result["action"], result["place"], text)
+        late = time.monotonic() - ended
+        if late > 3:
+            self.get_logger().warn(f"That took {late:.1f} seconds, which is slow")
 
 
 def main():
