@@ -1,0 +1,92 @@
+# D.U.M.E. perception
+
+The eyes and ears of D.U.M.E., a power wheelchair we're turning into a self-driving robot.
+This part finds people and objects, works out where they are, and understands spoken orders.
+It sends everything to the rest of the robot through ROS 2.
+
+![Demo: finding people, spotting objects and hearing orders](media/demo.gif)
+
+*Left: what the camera sees. Right: the Kinect's distance map, where red is close and blue is far.
+[Watch the video version](media/demo.mp4).*
+
+## What it does
+
+- **Finds people** and gives their angle and distance, like "20 degrees left, 2.1 m"
+- **Finds objects:** big ones like chairs, couches and tables at any distance it can see them, and small ones like cups and phones within 1.25 m
+- **Hears orders** that start with "Hey Dummy", like "Hey Dummy, go to the kitchen"
+- **Recovers by itself** if the microphone or camera is unplugged
+
+![Two people with their angle and distance](media/screenshot.jpg)
+
+## The robot
+
+| Where it started | The base | The wiring |
+|---|---|---|
+| ![The power wheelchair](media/wheelchair.jpg) | ![The wheelchair base with a laptop on top](media/base.jpg) | ![An Arduino wired to the joystick](media/wiring.jpg) |
+
+## What it sends
+
+| Topic | Example |
+|---|---|
+| `/people` | `{"count": 1, "where": ["20 degrees left"], "degrees": [20], "meters": [2.1]}` |
+| `/objects` | `{"objects": [{"name": "chair", "degrees": -12, "meters": 1.8}]}` |
+| `/voice_command` | `{"action": "go", "place": "kitchen", "text": "go to the kitchen"}` |
+
+Every message is a `std_msgs/String` with JSON inside.
+
+- **`degrees`:** plus is left, minus is right, from the robot's point of view.
+- **`meters`:** `null` means it couldn't measure. The person may be **too close**, so never treat it as "nobody there".
+- **`action`:** `go`, `follow`, `come`, `turn around` or `unknown`. `unknown` means someone spoke to the robot, but it wasn't one of these orders.
+- **No messages** means something is wrong, so the robot should stay still.
+
+## Set it up
+
+You need Ubuntu 26.04, ROS 2 Lyrical, an Xbox 360 Kinect with its power adapter, and a microphone.
+Without a Kinect, it uses a webcam and can't measure distance.
+
+```bash
+sudo apt install -y libfreenect-bin libfreenect-dev portaudio19-dev python3-venv
+git clone https://github.com/D-U-M-E/dume-perception.git ~/dume-perception
+python3 -m venv --system-site-packages ~/dume-env
+source ~/dume-env/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install ultralytics openvino faster-whisper sounddevice
+```
+
+Unplug the Kinect's USB and plug it back in after installing.
+
+## Run it
+
+```bash
+~/dume-perception/start.sh
+```
+
+The first start downloads the models, so it takes longer. Press Ctrl + C to stop.
+
+To see the messages, open a second terminal:
+
+```bash
+source /opt/ros/lyrical/setup.bash
+ros2 topic echo /people
+```
+
+## Files
+
+| File | What it does |
+|---|---|
+| `start.sh` | Starts everything |
+| `people_node.py` | People, objects, angles and distances (YOLO26 and the Kinect) |
+| `voice_node.py` | "Hey Dummy" and orders (Whisper) |
+
+## Not done yet
+
+- It doesn't drive the wheelchair. Something still has to turn these messages into movement.
+- Rooms need to be saved on a map before "go to the kitchen" can work.
+- Orders take about 2 to 3 seconds to go out.
+- The camera only sees about 31 degrees to each side.
+- YOLO makes mistakes, like calling a backpack a dog.
+
+## Safety
+
+This code must never be the only thing keeping people safe. There is no voice stop.
+The robot needs a physical stop button that cuts power to the motors.
