@@ -100,21 +100,43 @@ def colour_map(depth):
     return picture
 
 
-def how_far(depth, box):
-    """Metres to the person in this box, or None if the Kinect can't tell."""
+def measure(depth, box, person=False):
+    """Returns (metres, x of the middle), or (None, None) if the Kinect can't tell.
+
+    A box also has wall and floor in it. So this groups the dots by distance and uses one
+    group: the closest real group for a person, and the biggest one for an object."""
     if depth is None:
-        return None
+        return None, None
+    high, wide = depth.shape
     left, top, right, bottom = box[:4]
-    wide, tall = right - left, bottom - top
-    # only look at the middle of the body, so we don't measure the wall behind
-    chest = depth[int(top + 0.2 * tall):int(top + 0.6 * tall) + 1,
-                  int(left + 0.3 * wide):int(left + 0.7 * wide) + 1]
-    good = chest[(chest > 400) & (chest < 8000)]       # 0 means it couldn't measure
-    if good.size == 0 or good.size < 0.1 * chest.size:
-        return None
-    straight = float(np.percentile(good, 40)) / 1000
-    # the Kinect measures straight ahead, so correct it for people off to the side
-    return straight / math.cos(math.radians(angle((left + right) / 2 / depth.shape[1])))
+    if person:
+        bottom = top + 0.75 * (bottom - top)        # skip the feet and the floor
+    else:                                           # skip the edges
+        left, right = left + 0.15 * (right - left), right - 0.15 * (right - left)
+        top, bottom = top + 0.15 * (bottom - top), bottom - 0.15 * (bottom - top)
+    left, top = max(0, int(left)), max(0, int(top))
+    area = depth[top:min(high, int(bottom) + 1):2, left:min(wide, int(right) + 1):2]
+    good = (area > 400) & (area < 8000)             # 0 means it couldn't measure
+    values = area[good]
+    if values.size < 20 or values.size < 0.08 * area.size:
+        return None, None
+    counts = np.bincount(values // 100, minlength=82)               # 10 cm steps
+    groups = np.convolve(counts, np.ones(5, int), "same")           # 50 cm wide groups
+    if person:
+        big_enough = np.flatnonzero(groups >= max(0.2 * values.size, 0.5 * groups.max()))
+        near = big_enough[0]
+        peak = near + int(np.argmax(groups[near:near + 5]))
+    else:
+        peak = int(np.argmax(groups))
+    group = good & (np.abs(area.astype(np.int32) - (peak * 100 + 50)) <= 250)
+    straight = float(np.median(area[group])) / 1000
+    x = (left + 2 * float(np.median(np.nonzero(group)[1]))) / wide
+    # the Kinect measures straight ahead, so correct it for things off to the side
+    return straight / math.cos(math.radians(angle(x))), x
+
+
+def how_far(depth, box):
+    return measure(depth, box)[0]
 
 
 def merge_boxes(boxes):
@@ -150,12 +172,17 @@ class PeopleTracker:
             near = min(free, key=lambda p: abs(p["x"] - x), default=None)
             if near and abs(near["x"] - x) < 0.2:
                 free.remove(near)
-                near["x"] = 0.6 * near["x"] + 0.4 * x
+                # small wobbles get smoothed a lot, real movement hardly at all
+                follow = min(0.8, max(0.15, abs(x - near["x"]) / 0.15))
+                near["x"] += follow * (x - near["x"])
                 near["seen"] = now
                 near["times"] += 1
                 if far is not None:
+                    # the middle one of the last 5, so one wild number can't move it
+                    near["recent"] = (near["recent"] + [far])[-5:]
+                    middle = sorted(near["recent"])[len(near["recent"]) // 2]
                     old = near["far"]
-                    near["far"] = far if old is None else 0.6 * old + 0.4 * far
+                    near["far"] = middle if old is None else 0.5 * old + 0.5 * middle
                     near["measured"] = now
             elif sure >= self.start_sure:
                 new.append((x, far))
@@ -165,15 +192,16 @@ class PeopleTracker:
             if moved:
                 free.remove(moved)
                 moved.update(x=x, seen=now, times=moved["times"] + 1,
-                             far=far, measured=now)
+                             far=far, measured=now, recent=[] if far is None else [far])
             else:
                 self.people.append({"x": x, "seen": now, "times": 1,
-                                    "far": far, "measured": now})
+                                    "far": far, "measured": now,
+                                    "recent": [] if far is None else [far]})
         self.people = [p for p in self.people if now - p["seen"] < REMEMBER]
         # someone only counts after a few sightings, so one bad frame is ignored
         for p in self.people:
             if now - p["measured"] > REMEMBER:       # too old to trust
-                p["far"] = None
+                p["far"], p["recent"] = None, []
         people = [p for p in self.people if p["times"] >= SEEN_TIMES]
         people.sort(key=lambda p: (p["far"] is None, p["far"] or 0, p["x"]))
         return [(p["x"], None if p["far"] is None else round(p["far"], 1)) for p in people]
@@ -253,8 +281,13 @@ class PeopleNode(Node):
                 boxes.setdefault(kind, []).append((*box, sure))
 
         def found(kind):
-            return [((b[0] + b[2]) / 2 / width, b[4], how_far(depth, b))
-                    for b in merge_boxes(boxes.get(kind, []))]
+            things = []
+            for b in merge_boxes(boxes.get(kind, [])):
+                far, x = measure(depth, b, person=kind == 0)
+                if x is None or kind != 0:
+                    x = (b[0] + b[2]) / 2 / width
+                things.append((x, b[4], far))
+            return things
 
         now = time.monotonic()
         people = self.tracker.update(found(0), now)
