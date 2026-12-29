@@ -41,7 +41,7 @@ NAME = re.compile(rf"\b(?:hey|hay|hei|hi|hello|ok|okay|yo|eh|ay)[\s,.!?-]*{SOUND
                   r"|^(?:(?:a|the|uh|um|so)\s+)?(?:dummy|dummie|dumby|dumi)\b[\s,.!?]*", re.I)
 NAME_LAST = re.compile(r"[\s,]+(?:dummy|dummie|dumby|dumi)[\s.!?]*$", re.I)
 
-GO = re.compile(r"\b(?:go|goes|drive|move|head|take me|bring me|get me)\b"
+GO = re.compile(r"\b(?:go|goes|come|drive|move|head|take me|bring me|get me)\b"
                 r"(?: \w+){0,2}? (?:to|into|in|by|near|towards?)"
                 r"(?: (?:the|my|a|an|your|our))? (?P<place>.+)")
 GO_SHORT = re.compile(r"\bgo (?:over )?(?P<place>there|here|home|outside|upstairs|downstairs)\b")
