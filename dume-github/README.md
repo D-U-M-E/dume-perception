@@ -31,6 +31,7 @@ It sends everything to the rest of the robot through ROS 2.
 | `/people` | `{"count": 1, "where": ["20 degrees left"], "degrees": [20], "meters": [2.1]}` |
 | `/objects` | `{"objects": [{"name": "chair", "degrees": -12, "meters": 1.8}]}` |
 | `/voice_command` | `{"action": "go", "place": "kitchen", "text": "go to the kitchen"}` |
+| `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
 
 Every message is a `std_msgs/String` with JSON inside.
 

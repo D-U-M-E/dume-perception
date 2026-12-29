@@ -9,8 +9,14 @@ source /opt/ros/lyrical/setup.bash
 source ~/dume-env/bin/activate
 cd ~/dume-perception
 
-python voice_node.py &
+# if the voice program crashes, start it again
+(
+  until python voice_node.py; do
+    echo "The voice program crashed. Starting it again..."
+    sleep 1
+  done
+) &
 VOICE=$!
-trap 'kill $VOICE 2>/dev/null' EXIT
+trap 'kill $VOICE 2>/dev/null; pkill -9 -f voice_node.py' EXIT
 
 python people_node.py

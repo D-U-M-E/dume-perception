@@ -5,6 +5,7 @@ Actions: go, follow, come, turn around, unknown
 "unknown" means it was talking to the robot, but it isn't one of these orders.
 There is NO voice stop. Stopping is the job of the physical stop button."""
 import json
+import os
 import queue
 import re
 import threading
@@ -246,6 +247,7 @@ def main():
         pass
     finally:
         node.close_mic()
+        os._exit(0)     # leave right away, so Whisper cannot crash while closing
 
 
 if __name__ == "__main__":

@@ -2,10 +2,13 @@
 
 /people:  {"count": 1, "where": ["20 degrees left"], "degrees": [20], "meters": [2.1]}
 /objects: {"objects": [{"name": "chair", "degrees": -12, "meters": 1.8}]}
+/camera/image_raw: the plain camera picture, 640x480, 10 a second
+/camera/image_raw/compressed: the same picture as a JPEG, for other computers
 "degrees" is the angle from straight ahead: plus is left, minus is right (the ROS way).
 Left and right are from the robot's point of view.
 The closest person comes first. "meters" is null when the distance isn't known.
 If the Kinect isn't plugged in, it uses the webcam and every distance is null."""
+import array
 import ctypes
 import json
 import math
@@ -16,6 +19,7 @@ import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 from ultralytics import YOLO
 
@@ -212,6 +216,9 @@ class PeopleNode(Node):
         super().__init__("people_node")
         self.pub = self.create_publisher(String, "people", 10)
         self.object_pub = self.create_publisher(String, "objects", 10)
+        # only the newest picture matters, so it never keeps a line of old ones
+        self.picture_pub = self.create_publisher(Image, "camera/image_raw", 1)
+        self.jpeg_pub = self.create_publisher(CompressedImage, "camera/image_raw/compressed", 1)
         self.model = self.load_model()
         self.cam = None
         self.misses = 0
@@ -268,6 +275,7 @@ class PeopleNode(Node):
                 self.open_camera()
             return
         self.misses = 0
+        self.send_picture(frame)
         # class 0 is "person"
         result = self.model(frame, classes=[0, *self.objects], conf=OBJECT_KEEP,
                             imgsz=SIZE, verbose=False)[0]
@@ -313,6 +321,26 @@ class PeopleNode(Node):
             return size > 0.05 * frame.shape[0] * frame.shape[1]
         already_there = bool(self.object_trackers[kind].people)
         return far <= CLOSE + (0.15 if already_there else 0)     # so it doesn't flicker at the line
+
+    def send_picture(self, frame):
+        """Shares the camera, because only one program can open the Kinect."""
+        stamp = self.get_clock().now().to_msg()
+        if self.picture_pub.get_subscription_count():       # no work if nobody's watching
+            message = Image()
+            message.header.stamp, message.header.frame_id = stamp, "camera"
+            message.height, message.width = frame.shape[:2]
+            message.encoding, message.is_bigendian = "bgr8", 0
+            message.step = frame.shape[1] * 3
+            message.data = array.array("B", frame.tobytes())
+            self.picture_pub.publish(message)
+        if self.jpeg_pub.get_subscription_count():
+            ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ok:
+                message = CompressedImage()
+                message.header.stamp, message.header.frame_id = stamp, "camera"
+                message.format = "bgr8; jpeg compressed bgr8"
+                message.data = array.array("B", jpeg.tobytes())
+                self.jpeg_pub.publish(message)
 
     def send_objects(self, found, now):
         objects = []
