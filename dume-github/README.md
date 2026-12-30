@@ -13,8 +13,33 @@ It sends everything to the rest of the robot through ROS 2.
 
 - **Finds people** and gives their angle and distance, like "20 degrees left, 2.1 m"
 - **Finds objects:** big ones like chairs, couches and tables at any distance it can see them, and small ones like cans, bottles and shoes up to about 4 m
+- **Watches behind too**, with a second camera on the back of the chair
 - **Hears orders** that start with "Hey Dummy", like "Hey Dummy, go to the kitchen"
 - **Recovers by itself** if the microphone or camera is unplugged
+
+## See it working
+
+### In front
+
+![The front camera finding a couch, a cat, a backpack, a bottle and two cans, next to the distance map](media/sees-front.jpg)
+
+*A couch, a cat, a backpack, a bottle and two cans, all found at once. The number beside each name is how sure it is, out of 1.
+The bottle is about 1.4 m away and the far can is about 2.4 m away.*
+
+### Behind
+
+![The back camera finding two people, with an angle for each](media/sees-behind.jpg)
+
+*The back camera finds both people and gives each one a number and an angle. It can't measure distance, so it shows "? m".*
+
+### Everything at once
+
+![Both camera windows open, with the ROS 2 messages in the terminal below](media/full-screen.jpg)
+
+*Both cameras and the microphone running together, with their messages in the terminal.
+This picture is put together from three screenshots taken about a minute apart, so the numbers in the terminal don't match the camera views exactly.*
+
+### People and distance
 
 ![Two people with their angle and distance](media/screenshot.jpg)
 
@@ -33,9 +58,8 @@ It sends everything to the rest of the robot through ROS 2.
 | `/voice_command` | `{"time": 1798585174.7, "action": "go", "place": "kitchen", "text": "go to the kitchen", "confidence": 0.88}` |
 | `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
 | `/back/people`, `/back/objects`, `/back/camera/image_raw` | The same things from the camera on the back. Straight behind is 180 degrees, `meters` is always `null`, and `ids` start at 1001 |
-| `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
 
-Every message is a `std_msgs/String` with JSON inside.
+Every message is a `std_msgs/String` with JSON inside, except the camera pictures.
 
 - **`degrees`:** plus is left, minus is right, from the robot's point of view.
 - **`meters`:** `null` means it couldn't measure. The person may be **too close**, so never treat it as "nobody there".
