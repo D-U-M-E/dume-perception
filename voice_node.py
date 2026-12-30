@@ -1,6 +1,9 @@
 """D.U.M.E. voice: say "Hey Dummy" and an order, and it goes out on /voice_command.
 
-Example: {"action": "go", "place": "washroom", "text": "go to the washroom"}
+Example: {"time": 1798585174.7, "action": "go", "place": "washroom",
+          "text": "go to the washroom", "confidence": 0.88}
+"time" is when the person finished talking, in seconds.
+"confidence" is how sure Whisper is about the words, from 0 to 1.
 Actions: go, follow, come, turn around, unknown
 "unknown" means it was talking to the robot, but it isn't one of these orders.
 There is NO voice stop. Stopping is the job of the physical stop button."""
@@ -154,6 +157,7 @@ class VoiceNode(Node):
         self.mic = None
         self.awake_until = -100.0
         self.unfinished = ""
+        self.unfinished_sure = 1.0
         threading.Thread(target=self.keep_going, daemon=True).start()
 
     def open_mic(self):
@@ -200,21 +204,22 @@ class VoiceNode(Node):
         parts, _ = self.whisper.transcribe(
             even_volume(audio), beam_size=3, temperature=0, hotwords=HINTS, max_new_tokens=50,
             condition_on_previous_text=False, without_timestamps=True)
-        return " ".join(p.text.strip() for p in parts
-                        if p.no_speech_prob < 0.7 and p.avg_logprob > -1.2).strip()
+        good = [p for p in parts if p.no_speech_prob < 0.7 and p.avg_logprob > -1.2]
+        sure = min((float(np.exp(p.avg_logprob)) for p in good), default=0.0)
+        return " ".join(p.text.strip() for p in good).strip(), round(min(sure, 1.0), 2)
 
     def listen(self):
         for audio in sentences(self.next_block, self.detector):
             # when this sentence began and ended, counting sound still waiting in line
             ended = time.monotonic() - self.sound.qsize() * BLOCK / RATE
             began = ended - len(audio) / RATE
-            text = self.transcribe(audio)
+            text, sure = self.transcribe(audio)
             words = clean(text)
             # in noise, Whisper sometimes just repeats the hints back
             if words and not (len(words.split()) >= 4 and words in clean(HINTS)):
-                self.decide(text, began, ended)
+                self.decide(text, sure, began, ended)
 
-    def decide(self, text, began, ended):
+    def decide(self, text, sure, began, ended):
         called, order = find_name(text)
         if not called and began > self.awake_until:
             self.unfinished = ""
@@ -222,18 +227,21 @@ class VoiceNode(Node):
             return
         if not called and self.unfinished:           # "go to the..." then "kitchen"
             order = f"{self.unfinished} {order}"
+            sure = min(sure, self.unfinished_sure)
         late = time.monotonic() - ended
         if late > TOO_OLD:
             self.get_logger().warning(f"Threw away an old order ({late:.0f} seconds late): {text}")
             return
         action, place = understand(order)
         if not order or (action == "unknown" and UNFINISHED.search(order)):
-            self.unfinished = order.rstrip(" ,.")
+            self.unfinished, self.unfinished_sure = order.rstrip(" ,."), sure
             self.awake_until = ended + AWAKE_FOR
             self.get_logger().info(f"Yes? I'm listening. {self.unfinished}".rstrip())
             return
         self.unfinished, self.awake_until = "", -100.0
-        message = json.dumps({"action": action, "place": place, "text": order})
+        spoken = self.get_clock().now().nanoseconds / 1e9 - late
+        message = json.dumps({"time": round(spoken, 3), "action": action, "place": place,
+                              "text": order, "confidence": sure})
         self.pub.publish(String(data=message))
         self.get_logger().info(f"Sent: {message}  ({late:.1f}s)")
 
