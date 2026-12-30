@@ -3,3 +3,4 @@ runs/
 __pycache__/
 *_openvino_model/
 *_openvino_model/
+!extras_openvino_model/

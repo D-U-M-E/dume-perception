@@ -1,10 +1,14 @@
 #!/bin/bash
 # close any old copies first, because only one can use each camera
-pkill -9 -f people_node.py
-pkill -9 -f back_node.py
-pkill -9 -f voice_node.py
+for old in $(pgrep -f "bash .*start\.sh"); do
+  [ "$old" != "$$" ] && kill -9 "$old" 2>/dev/null
+done
+# ask nicely first, so the Kinect gets closed properly
+pkill -INT -f "python (people|back|voice)_node.py"
+sleep 3
+pkill -9 -f "python (people|back|voice)_node.py"
 pkill -9 -f freenect-glview
-sleep 2
+sleep 1
 
 source /opt/ros/lyrical/setup.bash
 source ~/dume-env/bin/activate
@@ -22,6 +26,6 @@ keep_running voice_node.py &
 VOICE=$!
 keep_running back_node.py &
 BACK=$!
-trap 'kill $VOICE $BACK 2>/dev/null; pkill -9 -f voice_node.py; pkill -9 -f back_node.py' EXIT
+trap 'kill $VOICE $BACK 2>/dev/null; pkill -9 -f "python (voice|back)_node.py"' EXIT
 
 keep_running people_node.py

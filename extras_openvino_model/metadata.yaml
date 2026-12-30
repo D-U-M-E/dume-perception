@@ -1,0 +1,73 @@
+description: "Ultralytics YOLOe-26s-seg model trained on {'train': {'grounding_data': [{'img_path': '../datasets/flickr/full_images/', 'json_file': '../datasets/flickr/annotations/final_flickr_separateGT_train_segm.json'}, {'img_path': '../datasets/mixed_grounding/gqa/images', 'json_file': '../datasets/mixed_grounding/annotations/final_mixed_train_no_coco_segm.json'}, {'img_path': '../datasets/Objects365v1/images/train', 'json_file': '../datasets/Objects365v1/annotations/objects365_train_segm.json'}]}, 'val': {'yolo_data': ['/home/louis/ultra_louis_work/datasets/lvis.yaml']}}"
+author: Ultralytics
+date: "2026-12-30T15:47:45.290071-05:00"
+version: "8.4.259"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: segment
+head: YOLOESegment26
+batch: 1
+imgsz:
+- 480
+- 640
+names:
+  0: soda can
+  1: beer can
+  2: energy drink can
+  3: tin can
+  4: plastic water bottle
+  5: glass bottle
+  6: cup
+  7: mug
+  8: toilet paper roll
+  9: toilet paper
+  10: paper towel roll
+  11: sneakers
+  12: boots
+  13: cardboard box
+  14: trash can
+  15: plastic bag
+  16: backpack
+  17: stairs
+  18: door
+  19: white door
+  20: electrical cable
+  21: extension cord
+  22: keys
+  23: headphones
+  24: eyeglasses
+  25: pen
+  26: light switch
+  27: electric fan
+  28: game controller
+  29: wheelchair
+  30: phone
+  31: remote control
+  32: book
+  33: person
+  34: chair
+  35: couch
+  36: television
+  37: laptop
+  38: desk
+  39: cabinet
+  40: wall
+  41: picture frame
+  42: curtain
+  43: jacket
+  44: toolbox
+  45: wallet
+  46: lamp
+  47: donut
+  48: pillow
+args:
+  data: null
+  batch: 1
+  fraction: 1.0
+  quantize: 16
+  nms: null
+  embed: null
+  dynamic: false
+channels: 3
+end2end: false

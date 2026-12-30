@@ -12,7 +12,7 @@ It sends everything to the rest of the robot through ROS 2.
 ## What it does
 
 - **Finds people** and gives their angle and distance, like "20 degrees left, 2.1 m"
-- **Finds objects:** big ones like chairs, couches and tables at any distance it can see them, and small ones like cups and phones within 1.25 m
+- **Finds objects:** big ones like chairs, couches and tables at any distance it can see them, and small ones like cans, bottles and shoes up to about 4 m
 - **Hears orders** that start with "Hey Dummy", like "Hey Dummy, go to the kitchen"
 - **Recovers by itself** if the microphone or camera is unplugged
 
@@ -29,7 +29,7 @@ It sends everything to the rest of the robot through ROS 2.
 | Topic | Example |
 |---|---|
 | `/people` | `{"time": 1798585167.138, "count": 1, "ids": [3], "confidence": [0.91], "where": ["20 degrees left"], "degrees": [20], "meters": [2.1]}` |
-| `/objects` | `{"time": 1798585167.138, "objects": [{"name": "chair", "confidence": 0.82, "degrees": -12, "meters": 1.8}]}` |
+| `/objects` | `{"time": 1798585167.138, "objects": [{"name": "can", "confidence": 0.52, "degrees": -12, "meters": 2.4, "about": false, "age": 0.8}]}` |
 | `/voice_command` | `{"time": 1798585174.7, "action": "go", "place": "kitchen", "text": "go to the kitchen", "confidence": 0.88}` |
 | `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
 | `/back/people`, `/back/objects`, `/back/camera/image_raw` | The same things from the camera on the back. Straight behind is 180 degrees, `meters` is always `null`, and `ids` start at 1001 |
@@ -39,6 +39,8 @@ Every message is a `std_msgs/String` with JSON inside.
 
 - **`degrees`:** plus is left, minus is right, from the robot's point of view.
 - **`meters`:** `null` means it couldn't measure. The person may be **too close**, so never treat it as "nobody there".
+- **`about`:** `true` means the distance is a rough guess, because the Kinect couldn't measure the thing itself.
+- **`age`:** how many seconds ago it was last seen. Trust low numbers more, especially while turning.
 - **`action`:** `go`, `follow`, `come`, `turn around` or `unknown`. `unknown` means someone spoke to the robot, but it wasn't one of these orders.
 - **No messages** means something is wrong, so the robot should stay still.
 
@@ -81,6 +83,7 @@ ros2 topic echo /people
 |---|---|
 | `start.sh` | Starts everything |
 | `people_node.py` | People, objects, angles and distances (YOLO26 and the Kinect) |
+| `extras_worker.py` | Looks for small and far things, like cans and shoes. `people_node.py` starts it |
 | `back_node.py` | The same, for the camera on the back of the chair |
 | `voice_node.py` | "Hey Dummy" and orders (Whisper) |
 

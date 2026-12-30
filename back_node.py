@@ -23,6 +23,7 @@ class BackNode(PeopleNode):
     WINDOW = "D.U.M.E. sees behind"
     EVERY = 0.2                 # 5 times a second, to leave the processor for the rest
     FIRST_ID = 1001
+    USE_EXTRAS = False          # the helper model only runs for the front, to save power
 
     def load_model(self):
         # if the fast model doesn't exist yet, people_node is making it, so wait for it

@@ -3,7 +3,10 @@
 /people:  {"time": 1798585167.138, "count": 1, "ids": [3], "confidence": [0.91],
            "where": ["20 degrees left"], "degrees": [20], "meters": [2.1]}
 /objects: {"time": 1798585167.138, "objects": [
-           {"name": "chair", "confidence": 0.82, "degrees": -12, "meters": 1.8}]}
+           {"name": "can", "confidence": 0.52, "degrees": -12, "meters": 2.4,
+            "about": true, "age": 0.8}]}
+"about" means the Kinect couldn't measure the thing itself (cans are shiny), so it measured
+what it's standing on. "age" is how many seconds ago it was last seen.
 "time" is when the picture was taken, in seconds. The camera picture has the same time.
 "confidence" is how sure YOLO is, from 0 to 1.
 "ids" are numbers, not names. Someone keeps their number while they're in view, and usually
@@ -17,10 +20,12 @@ If the Kinect isn't plugged in, it uses another webcam if there is one (never th
 camera), and every distance is null."""
 import array
 import ctypes
+import fcntl
 import glob
 import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -41,7 +46,7 @@ START_SURE = 0.65   # how sure YOLO must be to add a new person (higher = fewer 
 KEEP_SURE = 0.4     # how sure it must be to keep someone it already knows
 OBJECT_START = 0.5  # the same two numbers, for objects
 OBJECT_KEEP = 0.3
-CLOSE = 1.25        # metres. Closer than this, it reports every object it knows
+FAR = 4.0           # metres. Small things count up to here. Past that, distances get unreliable
 BIG = {"chair", "couch", "plant", "bed", "table", "toilet", "tv", "fridge", "oven",
        "bench", "bicycle"}      # farther than that, only these
 OUR_NAMES = {"potted plant": "plant", "dining table": "table", "refrigerator": "fridge",
@@ -49,7 +54,37 @@ OUR_NAMES = {"potted plant": "plant", "dining table": "table", "refrigerator": "
 # things that won't be in a house, so seeing one is a mistake
 SKIP = {"car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
         "fire hydrant", "stop sign", "parking meter", "bird", "horse", "sheep", "cow",
-        "elephant", "bear", "zebra", "giraffe", "kite", "surfboard", "snowboard", "skis"}
+        "elephant", "bear", "zebra", "giraffe", "kite", "surfboard", "snowboard", "skis",
+        # it kept calling toilet paper a donut or a cake, so leave those out
+        "donut", "cake", "tie", "frisbee"}
+# A second model that looks for things the first one doesn't know, now and then, on the side.
+# Left: how it was told to look for them. Right: what we call them.
+EXTRA_MODEL = "extras_openvino_model"
+EXTRA_NAMES = {
+    "soda can": "can", "beer can": "can", "energy drink can": "can", "tin can": "can",
+    "plastic water bottle": "bottle", "glass bottle": "bottle", "cup": "cup", "mug": "cup",
+    "toilet paper roll": "toilet paper", "toilet paper": "toilet paper",
+    "paper towel roll": "paper towel", "sneakers": "shoe", "boots": "shoe",
+    "cardboard box": "box", "trash can": "trash can", "plastic bag": "bag",
+    "backpack": "backpack", "stairs": "stairs", "door": "door", "white door": "door",
+    "electrical cable": "cable", "extension cord": "cable", "keys": "keys",
+    "headphones": "headphones", "eyeglasses": "glasses", "pen": "pen",
+    "light switch": "light switch", "electric fan": "fan", "game controller": "controller",
+    "wheelchair": "wheelchair", "phone": "phone", "remote control": "remote", "book": "book"}
+BIG_EXTRAS = {"door", "stairs", "wheelchair", "trash can", "box", "fan"}    # any distance
+# where the second model knows better: "can" replaces the first model's "bottle" or "cup"
+BETTER_NAME = {"can": ("bottle", "cup", "vase"), "wheelchair": ("chair",),
+               "toilet paper": ("cup", "bowl", "vase"), "paper towel": ("cup", "bottle", "vase")}
+# these look alike from far away, so it votes over several looks before choosing a name
+LOOK_ALIKE = {"can": 1.4, "cup": 1.0, "bottle": 1.0}    # how much each vote counts
+EASIER = {"can": 0.3, "toilet paper": 0.3}   # needs less proof, because it's hard to spot
+EXTRA_START, EXTRA_KEEP = 0.4, 0.25     # how sure it must be, to add and to keep something
+EXTRA_EVERY = 0.25      # seconds between looks
+EXTRA_REMEMBER = 4.0    # seconds to remember something it saw
+EXTRA_MISSES = 3        # forget it sooner if it looked at that spot this many times and it's gone
+# It looks at the whole picture, then zooms in on 6 pieces, one at a time, to find far things.
+# Each one is (left, top, how many times bigger).
+VIEWS = [(0, 0, 1)] + [(x, y, 2) for y in (100, 240) for x in (0, 160, 320)]
 REMEMBER = 0.8      # seconds to remember someone after losing sight of them
 BACK_CAMERA = "C270"    # part of the name of the camera on the back of the chair
 OPEN_LIMIT = 20     # seconds the Kinect gets to start before we call it stuck
@@ -88,6 +123,31 @@ class Kinect:
 
     def release(self):
         self.lib.freenect_sync_stop()
+
+
+def find_kinect():
+    """The Kinect camera's USB address, or None if it isn't plugged in."""
+    for folder in glob.glob("/sys/bus/usb/devices/*"):
+        try:
+            if open(folder + "/idVendor").read().strip() != "045e":
+                continue
+            if open(folder + "/idProduct").read().strip() != "02ae":
+                continue
+            bus, device = (int(open(f"{folder}/{n}").read()) for n in ("busnum", "devnum"))
+            return f"/dev/bus/usb/{bus:03d}/{device:03d}"
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def reset_usb(address):
+    """Like unplugging it and plugging it back in, but from here."""
+    try:
+        with open(address, "wb") as device:
+            fcntl.ioctl(device, 0x5514, 0)      # USBDEVFS_RESET
+        return True
+    except OSError:
+        return False
 
 
 def find_webcams():
@@ -254,6 +314,24 @@ def someone_behind(small, big, depth):
     return behind is not None and front is not None and behind - front > 0.4
 
 
+def small_distance(depth, box):
+    """Returns (metres, was it only about right?) for a small thing."""
+    if depth is None:
+        return None, False
+    left, top, right, bottom = box[:4]
+    edge_x, edge_y = 0.15 * (right - left), 0.15 * (bottom - top)
+    spots = [(left + edge_x, top + edge_y, right - edge_x, bottom - edge_y),
+             # can't measure it, so try what it's standing on, right under it
+             (left, bottom, right, bottom + max(6, 0.4 * (bottom - top)))]
+    for about, (a, b, c, d) in enumerate(spots):
+        area = depth[max(0, int(b)):int(d) + 1, max(MEASURED[0], int(a)):min(MEASURED[1], int(c)) + 1]
+        good = area[(area > 400) & (area < 8000)]
+        if good.size >= max(6, 0.25 * area.size):
+            x = (left + right) / 2 / depth.shape[1]
+            return float(np.median(good)) / 1000 / math.cos(math.radians(angle(x))), bool(about)
+    return None, False
+
+
 def merge_boxes(boxes, depth=None):
     """Drops extra boxes on the same person (like one on just an arm).
     boxes: list of (left, top, right, bottom, how sure)"""
@@ -299,8 +377,10 @@ def difference(a, b):
 class Tracker:
     """Remembers people or objects for a moment so they don't flicker."""
 
-    def __init__(self, start_sure=START_SURE):
+    def __init__(self, start_sure=START_SURE, remember=REMEMBER, seen_times=None):
         self.people = []
+        self.remember = remember
+        self.seen_times = seen_times
         self.start_sure = start_sure
         self.gone = []          # people who left, in case they come back
         self.next_id = 1
@@ -365,14 +445,14 @@ class Tracker:
                     self.people.append({"id": None, "x": x, "seen": now, "times": 1, "sure": sure,
                                         "far": far, "measured": now, "look": look, "strange": 0,
                                         "recent": [] if far is None else [far]})
-        self.gone += [p for p in self.people if now - p["seen"] >= REMEMBER and p["id"]]
+        self.gone += [p for p in self.people if now - p["seen"] >= self.remember and p["id"]]
         self.gone = [p for p in self.gone if now - p["seen"] < COME_BACK][-20:]
-        self.people = [p for p in self.people if now - p["seen"] < REMEMBER]
+        self.people = [p for p in self.people if now - p["seen"] < self.remember]
         for p in self.people:
-            if now - p["measured"] > REMEMBER:       # too old to trust
+            if now - p["measured"] > self.remember:       # too old to trust
                 p["far"], p["recent"] = None, []
         # someone only counts after a few sightings, so one bad frame is ignored
-        people = [p for p in self.people if p["times"] >= SEEN_TIMES]
+        people = [p for p in self.people if p["times"] >= (self.seen_times or SEEN_TIMES)]
         for p in people:
             if p["id"] is None:
                 p["id"] = self.pick_id(p)
@@ -391,6 +471,146 @@ class Tracker:
         return self.next_id - 1
 
 
+def overlap(a, b):
+    """How much two boxes cover the same spot, from 0 to 1."""
+    wide = min(a[2], b[2]) - max(a[0], b[0])
+    tall = min(a[3], b[3]) - max(a[1], b[1])
+    if wide <= 0 or tall <= 0:
+        return 0.0
+    both = wide * tall
+    return both / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both)
+
+
+class Extras:
+    """Looks for extra objects with a second model, which runs as its own program.
+
+    People are never kept waiting for it, and if it crashes, the camera keeps working."""
+
+    def __init__(self, log):
+        self.log = log
+        if not os.path.isdir(EXTRA_MODEL):
+            raise FileNotFoundError(f"the folder {EXTRA_MODEL} is missing")
+        self.memory = []        # everything it has seen lately
+        self.turn = 0           # which view is next
+        self.when = 0.0
+        self.worker = None
+        self.job, self.ready = None, threading.Event()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def start_worker(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extras_worker.py")
+        self.worker = subprocess.Popen(
+            [sys.executable, script, EXTRA_MODEL, *map(str, SIZE), str(EXTRA_KEEP)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.answer()       # waits for "ready"
+        self.log.info("Also looking for cans, shoes, boxes and more")
+
+    def answer(self):
+        line = self.worker.stdout.readline()
+        if not line:
+            raise RuntimeError(f"it stopped with code {self.worker.wait()}")
+        return line
+
+    def ask(self, frame):
+        self.worker.stdin.write(frame.tobytes())
+        self.worker.stdin.flush()
+        return json.loads(self.answer())
+
+    def give(self, frame, depth, known):
+        """known: list of (name, box) the first model already found in this picture"""
+        if self.job is None and time.monotonic() - self.when > EXTRA_EVERY:
+            self.job = (frame.copy(), depth, known)
+            self.ready.set()
+
+    def results(self):
+        """Everything it's sure about: name, box, how sure, metres, about, age."""
+        now = time.monotonic()
+        return [{**m, "age": now - m["seen"]} for m in list(self.memory)
+                if m["times"] >= 2 and now - m["seen"] < EXTRA_REMEMBER]
+
+    def work(self):
+        crashes = 0
+        while crashes < 3:
+            try:
+                self.start_worker()
+                while True:
+                    self.ready.wait()
+                    self.ready.clear()
+                    self.look(*self.job)
+                    self.when = time.monotonic()
+                    self.job = None
+                    crashes = 0
+            except Exception as problem:
+                crashes += 1
+                self.log.warning(f"The extra objects program crashed ({problem}), try {crashes} of 3")
+                if self.worker is not None:
+                    self.worker.kill()
+                self.ready.clear()
+                self.when, self.job = time.monotonic(), None
+                time.sleep(2)
+        self.log.error("Extra objects are off. People and normal objects still work.")
+        self.job = "off"
+
+    def look(self, frame, depth, known):
+        left, top, zoom = VIEWS[self.turn]
+        self.turn = (self.turn + 1) % len(VIEWS)
+        high, wide = SIZE[0] // zoom, SIZE[1] // zoom
+        piece = frame[top:top + high, left:left + wide]
+        if zoom > 1:
+            piece = cv2.resize(piece, SIZE[::-1], interpolation=cv2.INTER_CUBIC)
+        spotted = []
+        for prompt, box, sure in self.ask(piece):
+            name = EXTRA_NAMES.get(prompt)
+            if name is None or (zoom > 1 and self.cut_off(box)):
+                continue
+            box = [box[0] / zoom + left, box[1] / zoom + top, box[2] / zoom + left, box[3] / zoom + top]
+            far, about = small_distance(depth, box)
+            if name not in BIG_EXTRAS and (far is None or far > FAR):
+                continue
+            # skip it if the first model already has a good name for this spot
+            same_spot = [k for k, other in known if overlap(box, other) > 0.5]
+            if any(k not in BETTER_NAME.get(name, ()) for k in same_spot):
+                continue
+            spotted.append({"name": name, "box": box, "sure": sure, "far": far, "about": about})
+        self.remember(spotted, (left, top, left + wide, top + high), time.monotonic())
+
+    @staticmethod
+    def cut_off(box):
+        """True if a zoomed piece only shows part of it. Another piece will show all of it."""
+        return box[0] < 4 or box[1] < 4 or box[2] > SIZE[1] - 4 or box[3] > SIZE[0] - 4
+
+    def remember(self, spotted, view, now):
+        memory, new = self.memory, []
+        seen = set()
+        for s in sorted(spotted, key=lambda s: -s["sure"]):
+            middle = ((s["box"][0] + s["box"][2]) / 2, (s["box"][1] + s["box"][3]) / 2)
+            reach = max(12, 0.6 * max(s["box"][2] - s["box"][0], s["box"][3] - s["box"][1]))
+            same = [m for m in memory + new
+                    if (m["name"] == s["name"]
+                        or (m["name"] in LOOK_ALIKE and s["name"] in LOOK_ALIKE))
+                    and math.dist(m["middle"], middle) < reach]
+            if same:
+                m = min(same, key=lambda m: math.dist(m["middle"], middle))
+                m["votes"][s["name"]] = (m["votes"].get(s["name"], 0)
+                                         + s["sure"] * LOOK_ALIKE.get(s["name"], 1))
+                if id(m) in seen:
+                    continue
+                far = s["far"] if s["far"] is not None else m["far"]
+                m.update(s, name=max(m["votes"], key=m["votes"].get), far=far, middle=middle, seen=now, times=m["times"] + 1, misses=0)
+                seen.add(id(m))
+            elif s["sure"] >= EASIER.get(s["name"], EXTRA_START):
+                new.append({**s, "middle": middle, "seen": now, "times": 1, "misses": 0,
+                            "votes": {s["name"]: s["sure"] * LOOK_ALIKE.get(s["name"], 1)}})
+                seen.add(id(new[-1]))
+        for m in memory:
+            inside = (view[0] + 10 < m["box"][0] and m["box"][2] < view[2] - 10
+                      and view[1] + 10 < m["box"][1] and m["box"][3] < view[3] - 10)
+            if id(m) not in seen and inside and view[2] - view[0] < SIZE[1]:
+                m["misses"] += 1        # it zoomed in right there and it wasn't there
+        self.memory = [m for m in memory + new
+                       if m["misses"] < EXTRA_MISSES and now - m["seen"] < EXTRA_REMEMBER]
+
+
 class PeopleNode(Node):
     NAME = "people_node"
     TOPICS = ""                     # goes in front of every topic name
@@ -398,6 +618,7 @@ class PeopleNode(Node):
     WINDOW = "D.U.M.E. sees"
     EVERY = 0.1                     # seconds between pictures
     FIRST_ID = 1
+    USE_EXTRAS = True
 
     def __init__(self):
         super().__init__(self.NAME)
@@ -421,6 +642,12 @@ class PeopleNode(Node):
         self.object_trackers = {kind: Tracker(OBJECT_START) for kind in self.objects}
         self.last = None
         self.last_names = []
+        self.extras = None
+        if self.USE_EXTRAS:
+            try:
+                self.extras = Extras(self.get_logger())
+            except Exception as problem:
+                self.get_logger().warning(f"No extra objects, the rest still works ({problem})")
         self.timer = self.create_timer(self.EVERY, self.look)
         self.get_logger().info("Looking for people. Press Ctrl + C to stop.")
 
@@ -466,6 +693,7 @@ class PeopleNode(Node):
             os.environ["KINECT_TRIES"] = "0"
         except (OSError, AttributeError) as problem:
             self.cam = NoCamera()
+            self.retry_kinect(problem)
             # never use the back camera here, or behind the chair would look like in front
             for address in find_webcams():
                 if BACK_CAMERA in address:
@@ -477,6 +705,25 @@ class PeopleNode(Node):
                 except OSError:
                     pass
             self.get_logger().error(f"No Kinect ({problem}), so it can't see in front. Trying again...")
+
+    def retry_kinect(self, problem):
+        """After a bad start, the Kinect's software can crash, so begin again from zero."""
+        address = find_kinect()
+        tries = int(os.environ.get("KINECT_TRIES", 0)) + 1
+        others = [w for w in find_webcams() if BACK_CAMERA not in w]
+        if address is None or (tries > 3 and others):
+            return          # not plugged in, or it's time to settle for another webcam
+        self.get_logger().warning(f"The Kinect didn't start ({problem}). Trying again (try {tries})")
+        if tries >= 2:
+            worked = reset_usb(address)
+            self.get_logger().warning(f"Reset its USB connection: {'done' if worked else 'not allowed'}")
+        if tries >= 4:
+            self.get_logger().error("Still not starting. Unplug the Kinect's USB and wall power "
+                                    "for 10 seconds, then plug both back in.")
+        self.deadline = None
+        time.sleep(3)
+        os.environ["KINECT_TRIES"] = str(tries)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
     def angle(self, x):
         """Which way something is from the robot's point of view, in degrees."""
@@ -522,12 +769,20 @@ class PeopleNode(Node):
         def found(kind):
             things = []
             for b in merge_boxes(boxes.get(kind, []), depth if kind == 0 else None):
-                far, x = measure(depth, b, person=kind == 0)
+                if kind == 0 or self.objects[kind] in BIG:
+                    far, x = measure(depth, b, person=kind == 0)
+                else:
+                    far, x = small_distance(depth, b)[0], None
                 if x is None or kind != 0:
                     x = (b[0] + b[2]) / 2 / width
                 look = clothes(frame, b) if kind == 0 else None
                 things.append((x, b[4], far, look))
             return things
+
+        if self.extras:
+            known = [(self.objects[k], b[:4]) for k in boxes if k != 0 for b in boxes[k]
+                     if b[4] >= OBJECT_START]
+            self.extras.give(frame, depth, known)
 
         now = time.monotonic()
         people = self.tracker.update(found(0), now)
@@ -543,18 +798,24 @@ class PeopleNode(Node):
             self.get_logger().info(text)
             self.last = (degrees, meters, ids)
         picture = result[np.array(visible, dtype=bool)].plot() if any(visible) else frame.copy()
+        for e in (self.extras.results() if self.extras else []):
+            name, sure = e["name"], e["sure"]
+            left, top, right, bottom = map(int, e["box"])
+            cv2.rectangle(picture, (left, top), (right, bottom), (0, 200, 0), 2)
+            cv2.putText(picture, f"{name} {sure:.2f}", (left, max(14, top - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2, cv2.LINE_AA)
         self.show(picture, depth, people, degrees)
 
     def matters(self, kind, box, depth, frame):
-        """Big things always matter. Small things only matter when they're close."""
+        """Big things always matter. Small things only matter up to a few metres."""
         if self.objects[kind] in BIG:
             return True
-        far = how_far(depth, box)
+        far = small_distance(depth, box)[0]
         if far is None:     # can't measure: if it fills a lot of the picture, it's close
             size = (box[2] - box[0]) * (box[3] - box[1])
             return size > 0.05 * frame.shape[0] * frame.shape[1]
         already_there = bool(self.object_trackers[kind].people)
-        return far <= CLOSE + (0.15 if already_there else 0)     # so it doesn't flicker at the line
+        return far <= FAR + (0.3 if already_there else 0)       # so it doesn't flicker at the line
 
     def send_picture(self, frame, stamp):
         """Shares the camera, because only one program can open the Kinect."""
@@ -581,6 +842,17 @@ class PeopleNode(Node):
             for o in self.object_trackers[kind].update(found(kind), now):
                 objects.append({"name": name, "confidence": o["sure"],
                                 "degrees": round(self.angle(o["x"])), "meters": o["far"]})
+        for o in objects:
+            o.update(about=False, age=0.0)
+        for e in (self.extras.results() if self.extras else []):
+            name, degrees = e["name"], round(self.angle((e["box"][0] + e["box"][2]) / 2 / SIZE[1]))
+            near = [k for k in objects if abs(k["degrees"] - degrees) <= 3 and k["age"] == 0]
+            objects = [k for k in objects
+                       if k not in near or k["name"] not in BETTER_NAME.get(name, ())]
+            if not any(k["name"] == name for k in near):
+                objects.append({"name": name, "confidence": round(e["sure"], 2), "degrees": degrees,
+                                "meters": None if e["far"] is None else round(e["far"], 1),
+                                "about": e["about"], "age": round(max(0.1, e["age"]), 1)})
         self.object_pub.publish(String(data=json.dumps({"time": taken, "objects": objects})))
         names = sorted(o["name"] for o in objects)
         if names != self.last_names:         # only print when something appears or leaves

@@ -37,7 +37,8 @@ MIC_TIMEOUT = 3         # seconds without sound before the mic is restarted
 
 # Hints so Whisper spells these right. It can still hear places that aren't here.
 HINTS = ("Hey Dummy, washroom, bathroom, bedroom, kitchen, living room, hallway, front door, "
-         "window, table, chair, couch, desk, fridge, turn around, follow me, come here")
+         "window, table, chair, couch, desk, fridge, turn around, follow me, come here, "
+         "bottle, can, toilet paper, shoe, box, backpack, trash can")
 
 # The name, with room for accents: "hey dummy", "hi dumi", "ok tummy", "hey do me"...
 SOUNDS_LIKE_DUMMY = (r"(?:[dt](?:a|e|i|o|u|oo|ou|uh)(?:mm?|bb?|mb)(?:y|ie|i|ee|ey|e|a|ies|ys)"
@@ -47,7 +48,7 @@ NAME = re.compile(rf"\b(?:hey|hay|hei|hi|hello|ok|okay|yo|eh|ay)[\s,.!?-]*{SOUND
 NAME_LAST = re.compile(r"[\s,]+(?:dummy|dummie|dumby|dumi)[\s.!?]*$", re.I)
 
 GO = re.compile(r"\b(?:go|goes|come|drive|move|head|take me|bring me|get me)\b"
-                r"(?: \w+){0,2}? (?:to|into|in|by|near|towards?)"
+                r"(?: \w+){0,2}? (?:to|into|in|by|near|towards?|beside|behind|at)"
                 r"(?: (?:the|my|a|an|your|our))? (?P<place>.+)")
 GO_SHORT = re.compile(r"\bgo (?:over )?(?P<place>there|here|home|outside|upstairs|downstairs)\b")
 END = re.compile(r"(?: (?:please|now|for me|right now|thanks|thank you|okay|ok))+$")
