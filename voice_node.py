@@ -32,6 +32,7 @@ QUIET_BLOCKS = 7        # about 0.7 seconds of quiet means you finished
 MAX_BLOCKS = 100        # cut off after about 10 seconds
 AWAKE_FOR = 8           # seconds to give the order after just saying "Hey Dummy"
 TOO_OLD = 8             # seconds. An order later than this is thrown away
+MICROPHONE = "C270"     # part of the microphone's name. "" means whatever the PC normally uses
 MIC_TIMEOUT = 3         # seconds without sound before the mic is restarted
 
 # Hints so Whisper spells these right. It can still hear places that aren't here.
@@ -160,16 +161,31 @@ class VoiceNode(Node):
         self.unfinished_sure = 1.0
         threading.Thread(target=self.keep_going, daemon=True).start()
 
+    def find_mic(self):
+        """The microphone's number, whichever port it's in."""
+        if not MICROPHONE:
+            return None
+        sd._terminate()         # look again, in case it was just plugged in
+        sd._initialize()
+        mics = [(sd.query_hostapis(d["hostapi"])["name"] != "PulseAudio", number)
+                for number, d in enumerate(sd.query_devices())
+                if MICROPHONE in d["name"] and d["max_input_channels"] > 0]
+        if not mics:
+            raise RuntimeError(f"no {MICROPHONE} microphone, check that it's plugged in")
+        return min(mics)[1]     # PulseAudio's version first, because it can share the mic
+
     def open_mic(self):
         self.close_mic()
+        mic = self.find_mic()
         self.sound = sound = queue.Queue()
 
         def heard(data, frames, when, status):
             sound.put(data[:, 0].copy())
 
-        self.mic = sd.InputStream(samplerate=RATE, blocksize=BLOCK, channels=1,
+        self.mic = sd.InputStream(device=mic, samplerate=RATE, blocksize=BLOCK, channels=1,
                                   dtype="float32", callback=heard)
         self.mic.start()
+        self.get_logger().info(f"Microphone: {MICROPHONE or 'the default one'}")
         self.get_logger().info('Listening. Say "Hey Dummy" and an order. Press Ctrl + C to stop.')
 
     def close_mic(self):

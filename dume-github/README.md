@@ -32,6 +32,7 @@ It sends everything to the rest of the robot through ROS 2.
 | `/objects` | `{"time": 1798585167.138, "objects": [{"name": "chair", "confidence": 0.82, "degrees": -12, "meters": 1.8}]}` |
 | `/voice_command` | `{"time": 1798585174.7, "action": "go", "place": "kitchen", "text": "go to the kitchen", "confidence": 0.88}` |
 | `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
+| `/back/people`, `/back/objects`, `/back/camera/image_raw` | The same things from the camera on the back. Straight behind is 180 degrees, `meters` is always `null`, and `ids` start at 1001 |
 | `/camera/image_raw` | The plain camera picture, 640x480, about 10 a second. For another computer, use `/camera/image_raw/compressed` |
 
 Every message is a `std_msgs/String` with JSON inside.
@@ -57,6 +58,8 @@ pip install ultralytics openvino faster-whisper sounddevice
 
 Unplug the Kinect's USB and plug it back in after installing.
 
+Plug the Kinect and the Logitech C270 into USB ports with different Bus numbers (check with `lsusb`), or the C270's camera won't start.
+
 ## Run it
 
 ```bash
@@ -78,6 +81,7 @@ ros2 topic echo /people
 |---|---|
 | `start.sh` | Starts everything |
 | `people_node.py` | People, objects, angles and distances (YOLO26 and the Kinect) |
+| `back_node.py` | The same, for the camera on the back of the chair |
 | `voice_node.py` | "Hey Dummy" and orders (Whisper) |
 
 ## Not done yet

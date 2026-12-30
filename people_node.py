@@ -13,15 +13,18 @@ gets it back within a minute if they leave, going by the colours of their clothe
 "degrees" is the angle from straight ahead: plus is left, minus is right (the ROS way).
 Left and right are from the robot's point of view.
 The closest person comes first. "meters" is null when the distance isn't known.
-If the Kinect isn't plugged in, it uses the webcam and every distance is null."""
+If the Kinect isn't plugged in, it uses another webcam if there is one (never the back
+camera), and every distance is null."""
 import array
 import ctypes
+import glob
 import json
 import math
 import os
 import sys
 import threading
 import time
+os.environ.setdefault("OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT", "3")     # seconds, for webcams
 import cv2
 import numpy as np
 import rclpy
@@ -48,7 +51,9 @@ SKIP = {"car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traff
         "fire hydrant", "stop sign", "parking meter", "bird", "horse", "sheep", "cow",
         "elephant", "bear", "zebra", "giraffe", "kite", "surfboard", "snowboard", "skis"}
 REMEMBER = 0.8      # seconds to remember someone after losing sight of them
+BACK_CAMERA = "C270"    # part of the name of the camera on the back of the chair
 OPEN_LIMIT = 20     # seconds the Kinect gets to start before we call it stuck
+MEASURED = (18, 593) # the Kinect never measures outside these columns of the picture
 READ_LIMIT = 5      # seconds it gets to send a picture
 ZOOM = 525 / 640    # the Kinect's lens (focal length / picture width), used to work out angles
 SEEN_TIMES = 5      # how many times someone must be seen before they count
@@ -85,16 +90,82 @@ class Kinect:
         self.lib.freenect_sync_stop()
 
 
+def find_webcams():
+    """Every webcam's address. These names stay the same whichever port they're in."""
+    return sorted(glob.glob("/dev/v4l/by-id/*-video-index0"))
+
+
+def who_has(address):
+    """The names of other programs that have this camera open."""
+    camera, names = os.path.realpath(address), set()
+    for link in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.readlink(link) == camera and link.split("/")[2] != str(os.getpid()):
+                names.add(open(f"/proc/{link.split('/')[2]}/comm").read().strip())
+        except OSError:
+            pass
+    return ", ".join(sorted(names)) or "nobody else"
+
+
 class Webcam:
-    def __init__(self):
-        self.cam = cv2.VideoCapture(0)
+    """Always has the newest picture ready. No distances, because it can't measure them."""
+    # tried in this order: the later ones need less from the USB port
+    SETTINGS = [("MJPG", 640, 480), ("YUYV", 640, 480), ("MJPG", 320, 240), ("YUYV", 320, 240)]
+
+    def __init__(self, address):
+        tried = []
+        for code, wide, high in self.SETTINGS:
+            self.cam = cv2.VideoCapture(address, cv2.CAP_V4L2)
+            if not self.cam.isOpened():
+                tried.append(f"{code} {wide}x{high}: can't open it")
+                continue
+            self.cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*code))
+            self.cam.set(cv2.CAP_PROP_FRAME_WIDTH, wide)
+            self.cam.set(cv2.CAP_PROP_FRAME_HEIGHT, high)
+            start = time.monotonic()
+            if self.cam.read()[0]:
+                self.setting = f"{code} {wide}x{high}"
+                break
+            tried.append(f"{code} {wide}x{high}: no picture after {time.monotonic() - start:.1f}s")
+            self.cam.release()
+        else:
+            raise OSError("; ".join(tried) + f". Also open in: {who_has(address)}")
+        self.picture, self.when, self.running = None, 0.0, True
+        self.thread = threading.Thread(target=self.keep_reading, daemon=True)
+        self.thread.start()
+
+    def keep_reading(self):
+        while self.running:
+            ok, picture = self.cam.read()
+            if ok:
+                self.picture, self.when = picture, time.monotonic()
+            else:
+                time.sleep(0.1)
 
     def read(self):
-        ok, picture = self.cam.read()
-        return (picture if ok else None), None
+        for _ in range(20):         # wait a moment for the first picture
+            if self.picture is not None:
+                break
+            time.sleep(0.05)
+        if self.picture is None or time.monotonic() - self.when > 1:
+            return None, None       # an old picture is worse than none
+        picture = self.picture
+        if picture.shape[:2] != SIZE:
+            picture = cv2.resize(picture, SIZE[::-1])
+        return picture, None
 
     def release(self):
+        self.running = False
+        self.thread.join(timeout=2)
         self.cam.release()
+
+
+class NoCamera:
+    def read(self):
+        return None, None
+
+    def release(self):
+        pass
 
 
 def angle(x):
@@ -131,7 +202,10 @@ def measure(depth, box, person=False):
     else:                                           # skip the edges
         left, right = left + 0.15 * (right - left), right - 0.15 * (right - left)
         top, bottom = top + 0.15 * (bottom - top), bottom - 0.15 * (bottom - top)
-    left, top = max(0, int(left)), max(0, int(top))
+    tall, broad = box[3] - box[1], box[2] - box[0]
+    left, top, right = max(MEASURED[0], int(left)), max(0, int(top)), min(MEASURED[1], right)
+    if right - left < 10:
+        return None, None
     area = depth[top:min(high, int(bottom) + 1):2, left:min(wide, int(right) + 1):2]
     good = (area > 400) & (area < 8000)             # 0 means it couldn't measure
     values = area[good]
@@ -140,7 +214,8 @@ def measure(depth, box, person=False):
     # Very close, the Kinect loses most of a person. Then what's left to measure is behind
     # them, so a big box full of holes means "can't tell", not "far away".
     holes = 1 - values.size / area.size
-    too_close = person and holes > 0.4 and (right - left) * (bottom - top) > 0.12 * high * wide
+    big = (right - left) * (bottom - top) > 0.12 * high * wide or tall > 0.7 * high
+    too_close = person and holes > 0.4 and big
     counts = np.bincount(values // 100, minlength=82)               # 10 cm steps
     groups = np.convolve(counts, np.ones(5, int), "same")           # 50 cm wide groups
     if person:
@@ -153,6 +228,9 @@ def measure(depth, box, person=False):
     group = good & (np.abs(area.astype(np.int32) - (peak * 100 + 50)) <= 250)
     straight = float(np.median(area[group])) / 1000
     if too_close and straight > 1.0:
+        return None, None
+    # Nobody is 2.3 metres tall or 1.6 wide. If they'd have to be, that's the wall behind them.
+    if person and (tall * straight / (ZOOM * wide) > 2.3 or broad * straight / (ZOOM * wide) > 1.6):
         return None, None
     x = (left + 2 * float(np.median(np.nonzero(group)[1]))) / wide
     # the middle of the dots is steadier than the box, but it can't be far from its middle
@@ -314,13 +392,21 @@ class Tracker:
 
 
 class PeopleNode(Node):
+    NAME = "people_node"
+    TOPICS = ""                     # goes in front of every topic name
+    CAMERA = "Kinect"
+    WINDOW = "D.U.M.E. sees"
+    EVERY = 0.1                     # seconds between pictures
+    FIRST_ID = 1
+
     def __init__(self):
-        super().__init__("people_node")
-        self.pub = self.create_publisher(String, "people", 10)
-        self.object_pub = self.create_publisher(String, "objects", 10)
+        super().__init__(self.NAME)
+        self.pub = self.create_publisher(String, self.TOPICS + "people", 10)
+        self.object_pub = self.create_publisher(String, self.TOPICS + "objects", 10)
         # only the newest picture matters, so it never keeps a line of old ones
-        self.picture_pub = self.create_publisher(Image, "camera/image_raw", 1)
-        self.jpeg_pub = self.create_publisher(CompressedImage, "camera/image_raw/compressed", 1)
+        self.picture_pub = self.create_publisher(Image, self.TOPICS + "camera/image_raw", 1)
+        self.jpeg_pub = self.create_publisher(CompressedImage,
+                                              self.TOPICS + "camera/image_raw/compressed", 1)
         self.model = self.load_model()
         self.cam = None
         self.deadline = None        # when to give up on the Kinect, or None if we're not waiting
@@ -328,13 +414,14 @@ class PeopleNode(Node):
         self.misses = 0
         self.open_camera()
         self.tracker = Tracker()
+        self.tracker.next_id = self.FIRST_ID
         # YOLO's number for each object, and what we call it (0 is "person")
         self.objects = {kind: OUR_NAMES.get(name, name) for kind, name in self.model.names.items()
                         if kind != 0 and name not in SKIP}
         self.object_trackers = {kind: Tracker(OBJECT_START) for kind in self.objects}
         self.last = None
         self.last_names = []
-        self.timer = self.create_timer(0.1, self.look)   # 10 times a second
+        self.timer = self.create_timer(self.EVERY, self.look)
         self.get_logger().info("Looking for people. Press Ctrl + C to stop.")
 
     def load_model(self):
@@ -358,10 +445,10 @@ class PeopleNode(Node):
             time.sleep(0.5)
             if self.deadline is not None and time.monotonic() > self.deadline:
                 tries = int(os.environ.get("KINECT_TRIES", 0)) + 1
-                self.get_logger().error(f"The Kinect is stuck. Restarting the camera program (try {tries})")
+                self.get_logger().error(f"The {self.CAMERA} is stuck. Restarting its program (try {tries})")
                 if tries >= 2:
-                    self.get_logger().error("Still stuck. Unplug the Kinect's USB and wall power "
-                                            "for 10 seconds, then plug both back in.")
+                    self.get_logger().error(f"Still stuck. Unplug the {self.CAMERA} (and its wall power) "
+                                            "for 10 seconds, then plug it back in.")
                 os.environ["KINECT_TRIES"] = str(tries)
                 os.execv(sys.executable, [sys.executable, *sys.argv])
 
@@ -378,8 +465,25 @@ class PeopleNode(Node):
             self.get_logger().info("Using the Kinect")
             os.environ["KINECT_TRIES"] = "0"
         except (OSError, AttributeError) as problem:
-            self.get_logger().warning(f"No Kinect ({problem}). Using the webcam, so no distances.")
-            self.cam = Webcam()
+            self.cam = NoCamera()
+            # never use the back camera here, or behind the chair would look like in front
+            for address in find_webcams():
+                if BACK_CAMERA in address:
+                    continue
+                try:
+                    self.cam = Webcam(address)
+                    self.get_logger().warning(f"No Kinect ({problem}). Using a webcam, so no distances.")
+                    return
+                except OSError:
+                    pass
+            self.get_logger().error(f"No Kinect ({problem}), so it can't see in front. Trying again...")
+
+    def angle(self, x):
+        """Which way something is from the robot's point of view, in degrees."""
+        return angle(x)
+
+    def in_words(self, degrees):
+        return in_words(degrees)
 
     def changed(self, ids, degrees, meters):
         if self.last is None or self.last[2] != ids:
@@ -429,10 +533,10 @@ class PeopleNode(Node):
         people = self.tracker.update(found(0), now)
         self.send_objects(found, now, taken)
         ids = [p["id"] for p in people]
-        degrees = [round(angle(p["x"])) for p in people]
+        degrees = [round(self.angle(p["x"])) for p in people]
         meters = [p["far"] for p in people]
         text = json.dumps({"time": taken, "count": len(people), "ids": ids,
-                           "confidence": [p["sure"] for p in people], "where": [in_words(d) for d in degrees],
+                           "confidence": [p["sure"] for p in people], "where": [self.in_words(d) for d in degrees],
                            "degrees": degrees, "meters": meters})
         self.pub.publish(String(data=text))
         if self.changed(ids, degrees, meters):    # only print when something changes
@@ -476,12 +580,12 @@ class PeopleNode(Node):
         for kind, name in self.objects.items():
             for o in self.object_trackers[kind].update(found(kind), now):
                 objects.append({"name": name, "confidence": o["sure"],
-                                "degrees": round(angle(o["x"])), "meters": o["far"]})
+                                "degrees": round(self.angle(o["x"])), "meters": o["far"]})
         self.object_pub.publish(String(data=json.dumps({"time": taken, "objects": objects})))
         names = sorted(o["name"] for o in objects)
         if names != self.last_names:         # only print when something appears or leaves
             self.get_logger().info("Objects: " + (", ".join(
-                f"{o['name']} ({in_words(o['degrees'])}, {o['meters'] or '?'} m)"
+                f"{o['name']} ({self.in_words(o['degrees'])}, {o['meters'] or '?'} m)"
                 for o in objects) or "none"))
             self.last_names = names
 
@@ -492,18 +596,18 @@ class PeopleNode(Node):
         for view in views:
             cv2.line(view, (wide // 2, 0), (wide // 2, high), (255, 255, 255), 1)
             for row, (p, d) in enumerate(zip(people, degrees)):
-                label = f"#{p['id']} {in_words(d)}, {p['far'] or '?'} m"
+                label = f"#{p['id']} {self.in_words(d)}, {p['far'] or '?'} m"
                 cv2.circle(view, (int(p["x"] * wide), high // 2), 6, (255, 255, 255), -1)
                 for colour, thick in ((0, 0, 0), 4), ((255, 255, 255), 2):
                     cv2.putText(view, label, (10, high - 15 - 28 * row),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.75, colour, thick, cv2.LINE_AA)
-        cv2.imshow("D.U.M.E. sees", cv2.hconcat(views))
+        cv2.imshow(self.WINDOW, cv2.hconcat(views))
         cv2.waitKey(1)
 
 
-def main():
+def main(kind=PeopleNode):
     rclpy.init()
-    node = PeopleNode()
+    node = kind()
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
