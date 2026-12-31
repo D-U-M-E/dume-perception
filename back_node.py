@@ -20,6 +20,7 @@ class BackNode(PeopleNode):
     NAME = "back_node"
     TOPICS = "back/"
     CAMERA = "back camera"
+    FRAME = "back_camera"
     WINDOW = "D.U.M.E. sees behind"
     EVERY = 0.2                 # 5 times a second, to leave the processor for the rest
     FIRST_ID = 1001

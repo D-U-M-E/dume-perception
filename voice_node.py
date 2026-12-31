@@ -53,7 +53,10 @@ GO = re.compile(r"\b(?:go|goes|come|drive|move|head|take me|bring me|get me)\b"
 GO_SHORT = re.compile(r"\bgo (?:over )?(?P<place>there|here|home|outside|upstairs|downstairs)\b")
 END = re.compile(r"(?: (?:please|now|for me|right now|thanks|thank you|okay|ok))+$")
 AGAIN = re.compile(r" (?:go|take me|bring me|get me|drive) (?:to|into|in)\b")
-NOT_AN_ORDER = re.compile(r"\b(?:don't|dont|do not|never|not|stop|cancel|quit|no longer)\b")
+NOT_AN_ORDER = re.compile(r"\b(?:\w+n't|dont|do not|never|nevermind|not|stop|cancel|quit|no longer|avoid)\b")
+# "stop, dummy" and "forget it, dummy" count too. Programs that listen can cancel what they're doing
+CANCEL = re.compile(r"^(?:please )?(?:stop|cancel|halt|never ?mind|abort|forget it|wait|hold on|quit)\b")
+LOOK_FOR = re.compile(r"^(?:please )?(?:find|look for|search for|where is|where's|where are)\b")
 UNFINISHED = re.compile(r"\b(?:go|take me|bring me|get me|drive|to|the|my|into|near|by)[\s,.]*$", re.I)
 
 
@@ -87,9 +90,11 @@ def find_name(text):
     """Returns (was it called?, the rest of the sentence)."""
     called = NAME.search(text)
     if called:
-        return True, text[called.end():].strip()
+        parts = [p.strip() for p in NAME.split(text)[1:]]      # the last thing said after the name
+        return True, next((p for p in reversed(parts) if p.strip(" ,.!?")), "")
     last = NAME_LAST.search(text)           # "go to the kitchen, dummy"
-    if last and understand(text[:last.start()])[0] != "unknown":
+    start = clean(text[:last.start()]) if last else ""
+    if last and (understand(start)[0] != "unknown" or CANCEL.search(start) or LOOK_FOR.search(start)):
         return True, text[:last.start()].strip()
     return False, text
 
@@ -246,11 +251,11 @@ class VoiceNode(Node):
             order = f"{self.unfinished} {order}"
             sure = min(sure, self.unfinished_sure)
         late = time.monotonic() - ended
-        if late > TOO_OLD:
+        if late > TOO_OLD and not CANCEL.search(clean(order)):      # a late "stop" still means stop
             self.get_logger().warning(f"Threw away an old order ({late:.0f} seconds late): {text}")
             return
         action, place = understand(order)
-        if not order or (action == "unknown" and UNFINISHED.search(order)):
+        if not order or (action == "unknown" and UNFINISHED.search(order) and not NOT_AN_ORDER.search(clean(order))):
             self.unfinished, self.unfinished_sure = order.rstrip(" ,."), sure
             self.awake_until = ended + AWAKE_FOR
             self.get_logger().info(f"Yes? I'm listening. {self.unfinished}".rstrip())

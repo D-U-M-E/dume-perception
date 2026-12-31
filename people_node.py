@@ -6,7 +6,8 @@
            {"name": "can", "confidence": 0.52, "degrees": -12, "meters": 2.4,
             "about": true, "age": 0.8}]}
 "about" means the Kinect couldn't measure the thing itself (cans are shiny), so it measured
-what it's standing on. "age" is how many seconds ago it was last seen.
+what it's standing on. "age" is how many seconds before "time" it was last really seen (for people: "ages").
+messages.py explains the rest, like the exact numbers for programs.
 "time" is when the picture was taken, in seconds. The camera picture has the same time.
 "confidence" is how sure YOLO is, from 0 to 1.
 "ids" are numbers, not names. Someone keeps their number while they're in view, and usually
@@ -29,15 +30,23 @@ import subprocess
 import sys
 import threading
 import time
+# only problems get printed. To print everything: DUME_PRINT=all ~/dume-perception/start.sh
+PRINT_ALL = os.environ.get("DUME_PRINT") == "all"
+if not PRINT_ALL:
+    os.environ.setdefault("YOLO_VERBOSE", "False")
+os.environ["XDG_SESSION_TYPE"] = "x11"      # what the windows use anyway, without the warning
 os.environ.setdefault("OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT", "3")     # seconds, for webcams
 import cv2
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
+from rclpy.logging import LoggingSeverity
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 from ultralytics import YOLO
+
+from messages import object_row, objects_message, people_message
 
 MODEL = "yolo26s.pt"
 FAST_MODEL = "yolo26s_openvino_model"     # the same model, turned into a faster format
@@ -95,6 +104,7 @@ SEEN_TIMES = 5      # how many times someone must be seen before they count
 SAME_CLOTHES = 0.25 # how alike clothes must be to give someone their old number back
 DIFFERENT = 0.5     # clothes this different mean it's someone else
 COME_BACK = 60      # seconds to remember someone's number after they leave
+SAME_SPOT = 0.15      # metres. Two people can't be this close together, so it's one person seen twice
 SAME_PERSON = 0.6   # if this much of a box is inside a bigger one, it's the same person
 
 
@@ -191,6 +201,7 @@ class Webcam:
         else:
             raise OSError("; ".join(tried) + f". Also open in: {who_has(address)}")
         self.picture, self.when, self.running = None, 0.0, True
+        self.used, self.late = 0.0, 0.0
         self.thread = threading.Thread(target=self.keep_reading, daemon=True)
         self.thread.start()
 
@@ -204,12 +215,14 @@ class Webcam:
 
     def read(self):
         for _ in range(20):         # wait a moment for the first picture
-            if self.picture is not None:
+            if self.picture is not None and self.when != self.used:
                 break
             time.sleep(0.05)
-        if self.picture is None or time.monotonic() - self.when > 1:
+        picture, when = self.picture, self.when
+        self.late = time.monotonic() - when         # seconds since it was taken
+        if picture is None or when == self.used or self.late > 1:
             return None, None       # an old picture is worse than none
-        picture = self.picture
+        self.used = when
         if picture.shape[:2] != SIZE:
             picture = cv2.resize(picture, SIZE[::-1])
         return picture, None
@@ -419,7 +432,11 @@ class Tracker:
                     # the middle one of the last 5, so one wild number can't move it
                     p["recent"] = (p["recent"] + [far])[-5:]
                     middle = sorted(p["recent"])[len(p["recent"]) // 2]
-                    p["far"] = middle if p["far"] is None else 0.5 * p["far"] + 0.5 * middle
+                    two = p["recent"][-2:]
+                    if p["far"] is not None and len(two) == 2 and max(two) < p["far"] - 0.4:
+                        p["far"], p["recent"] = max(two), two       # it really did come closer
+                    else:
+                        p["far"] = middle if p["far"] is None else 0.5 * p["far"] + 0.5 * middle
                     p["measured"] = now
                 if look is not None and (p["look"] is None or p["id"] is None):
                     # still getting to know them
@@ -453,12 +470,17 @@ class Tracker:
                 p["far"], p["recent"] = None, []
         # someone only counts after a few sightings, so one bad frame is ignored
         people = [p for p in self.people if p["times"] >= (self.seen_times or SEEN_TIMES)]
+        # someone it just lost, right where it sees someone now, is the same person
+        here = [p for p in people if p["seen"] == now]
+        people = [p for p in people if p["seen"] == now or p["look"] is None
+                  or not any(same_spot((p["x"], p["far"]), (h["x"], h["far"])) for h in here)]
         for p in people:
             if p["id"] is None:
                 p["id"] = self.pick_id(p)
         people.sort(key=lambda p: (p["far"] is None, p["far"] or 0, p["x"]))
         return [{"id": p["id"], "x": p["x"], "sure": round(p["sure"], 2),
-                 "far": None if p["far"] is None else round(p["far"], 1)} for p in people]
+                 "far": None if p["far"] is None else round(p["far"], 1), "exact": p["far"],
+                 "age": max(0.0, now - p["seen"])} for p in people]
 
     def pick_id(self, new):
         """Their old number if they were here before, or else a new one."""
@@ -469,6 +491,13 @@ class Tracker:
                 return self.gone.pop(fits[0][1])["id"]
         self.next_id += 1
         return self.next_id - 1
+
+
+def same_spot(a, b):
+    """True if two people are standing in the same place. a and b: (x from 0 to 1, metres)"""
+    if a[1] is None or b[1] is None or abs(a[1] - b[1]) > 0.2:
+        return False
+    return abs(a[0] - b[0]) / ZOOM * min(a[1], b[1]) < SAME_SPOT
 
 
 def overlap(a, b):
@@ -516,10 +545,10 @@ class Extras:
         self.worker.stdin.flush()
         return json.loads(self.answer())
 
-    def give(self, frame, depth, known):
+    def give(self, frame, depth, known, taken=None):
         """known: list of (name, box) the first model already found in this picture"""
         if self.job is None and time.monotonic() - self.when > EXTRA_EVERY:
-            self.job = (frame.copy(), depth, known)
+            self.job = (frame.copy(), depth, known, time.monotonic() if taken is None else taken)
             self.ready.set()
 
     def results(self):
@@ -541,6 +570,9 @@ class Extras:
                     self.job = None
                     crashes = 0
             except Exception as problem:
+                time.sleep(0.5)
+                if not rclpy.ok():
+                    return          # everything is closing, so nothing went wrong
                 crashes += 1
                 self.log.warning(f"The extra objects program crashed ({problem}), try {crashes} of 3")
                 if self.worker is not None:
@@ -551,7 +583,7 @@ class Extras:
         self.log.error("Extra objects are off. People and normal objects still work.")
         self.job = "off"
 
-    def look(self, frame, depth, known):
+    def look(self, frame, depth, known, taken):
         left, top, zoom = VIEWS[self.turn]
         self.turn = (self.turn + 1) % len(VIEWS)
         high, wide = SIZE[0] // zoom, SIZE[1] // zoom
@@ -572,7 +604,7 @@ class Extras:
             if any(k not in BETTER_NAME.get(name, ()) for k in same_spot):
                 continue
             spotted.append({"name": name, "box": box, "sure": sure, "far": far, "about": about})
-        self.remember(spotted, (left, top, left + wide, top + high), time.monotonic())
+        self.remember(spotted, (left, top, left + wide, top + high), taken)
 
     @staticmethod
     def cut_off(box):
@@ -595,11 +627,14 @@ class Extras:
                                          + s["sure"] * LOOK_ALIKE.get(s["name"], 1))
                 if id(m) in seen:
                     continue
-                far = s["far"] if s["far"] is not None else m["far"]
-                m.update(s, name=max(m["votes"], key=m["votes"].get), far=far, middle=middle, seen=now, times=m["times"] + 1, misses=0)
+                if s["far"] is not None:
+                    m["measured"] = now
+                far = s["far"] if s["far"] is not None or now - m["measured"] > REMEMBER else m["far"]
+                m.update(s, name=max(m["votes"], key=m["votes"].get), far=far, middle=middle, seen=now,
+                         times=m["times"] + 1, misses=0)
                 seen.add(id(m))
             elif s["sure"] >= EASIER.get(s["name"], EXTRA_START):
-                new.append({**s, "middle": middle, "seen": now, "times": 1, "misses": 0,
+                new.append({**s, "middle": middle, "seen": now, "measured": now, "times": 1, "misses": 0,
                             "votes": {s["name"]: s["sure"] * LOOK_ALIKE.get(s["name"], 1)}})
                 seen.add(id(new[-1]))
         for m in memory:
@@ -615,6 +650,7 @@ class PeopleNode(Node):
     NAME = "people_node"
     TOPICS = ""                     # goes in front of every topic name
     CAMERA = "Kinect"
+    FRAME = "camera"                # the name of this camera's position, on its pictures
     WINDOW = "D.U.M.E. sees"
     EVERY = 0.1                     # seconds between pictures
     FIRST_ID = 1
@@ -622,6 +658,8 @@ class PeopleNode(Node):
 
     def __init__(self):
         super().__init__(self.NAME)
+        if not PRINT_ALL:
+            self.get_logger().set_level(LoggingSeverity.WARN)
         self.pub = self.create_publisher(String, self.TOPICS + "people", 10)
         self.object_pub = self.create_publisher(String, self.TOPICS + "objects", 10)
         # only the newest picture matters, so it never keeps a line of old ones
@@ -742,7 +780,9 @@ class PeopleNode(Node):
 
     def look(self):
         self.deadline = time.monotonic() + READ_LIMIT
+        began = time.monotonic()
         frame, depth = self.cam.read()
+        late = getattr(self.cam, "late", time.monotonic() - began if frame is not None else 0.0)
         self.deadline = None
         if frame is None:
             self.misses += 1
@@ -752,7 +792,11 @@ class PeopleNode(Node):
             return
         self.misses = 0
         stamp = self.get_clock().now().to_msg()
-        taken = round(stamp.sec + stamp.nanosec / 1e9, 3)
+        # when it was taken, not when it got here
+        whole = stamp.sec * 10 ** 9 + stamp.nanosec - int(min(late, 1.0) * 1e9)
+        stamp.sec, stamp.nanosec = whole // 10 ** 9, whole % 10 ** 9
+        taken, taken_mono = round(whole / 1e9, 3), time.monotonic() - late
+        self.has_depth = depth is not None
         self.send_picture(frame, stamp)
         # class 0 is "person"
         result = self.model(frame, classes=[0, *self.objects], conf=OBJECT_KEEP,
@@ -776,23 +820,24 @@ class PeopleNode(Node):
                 if x is None or kind != 0:
                     x = (b[0] + b[2]) / 2 / width
                 look = clothes(frame, b) if kind == 0 else None
+                # boxes come biggest first, so a second box on someone gets left out
+                if kind == 0 and any(same_spot((x, far), (t[0], t[2])) for t in things):
+                    continue
                 things.append((x, b[4], far, look))
             return things
 
         if self.extras:
             known = [(self.objects[k], b[:4]) for k in boxes if k != 0 for b in boxes[k]
                      if b[4] >= OBJECT_START]
-            self.extras.give(frame, depth, known)
+            self.extras.give(frame, depth, known, taken_mono)
 
         now = time.monotonic()
         people = self.tracker.update(found(0), now)
         self.send_objects(found, now, taken)
         ids = [p["id"] for p in people]
-        degrees = [round(self.angle(p["x"])) for p in people]
-        meters = [p["far"] for p in people]
-        text = json.dumps({"time": taken, "count": len(people), "ids": ids,
-                           "confidence": [p["sure"] for p in people], "where": [self.in_words(d) for d in degrees],
-                           "degrees": degrees, "meters": meters})
+        bearings = [self.angle(p["x"]) for p in people]
+        degrees, meters = [round(b) for b in bearings], [p["far"] for p in people]
+        text = people_message(taken, people, bearings, self.in_words, self.source(), self.has_depth)
         self.pub.publish(String(data=text))
         if self.changed(ids, degrees, meters):    # only print when something changes
             self.get_logger().info(text)
@@ -805,6 +850,10 @@ class PeopleNode(Node):
             cv2.putText(picture, f"{name} {sure:.2f}", (left, max(14, top - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2, cv2.LINE_AA)
         self.show(picture, depth, people, degrees)
+
+    def source(self):
+        """Which camera this is. Without the Kinect there are no distances, so say so."""
+        return "kinect" if isinstance(self.cam, Kinect) else "webcam"
 
     def matters(self, kind, box, depth, frame):
         """Big things always matter. Small things only matter up to a few metres."""
@@ -821,7 +870,7 @@ class PeopleNode(Node):
         """Shares the camera, because only one program can open the Kinect."""
         if self.picture_pub.get_subscription_count():       # no work if nobody's watching
             message = Image()
-            message.header.stamp, message.header.frame_id = stamp, "camera"
+            message.header.stamp, message.header.frame_id = stamp, self.FRAME
             message.height, message.width = frame.shape[:2]
             message.encoding, message.is_bigendian = "bgr8", 0
             message.step = frame.shape[1] * 3
@@ -831,7 +880,7 @@ class PeopleNode(Node):
             ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
                 message = CompressedImage()
-                message.header.stamp, message.header.frame_id = stamp, "camera"
+                message.header.stamp, message.header.frame_id = stamp, self.FRAME
                 message.format = "bgr8; jpeg compressed bgr8"
                 message.data = array.array("B", jpeg.tobytes())
                 self.jpeg_pub.publish(message)
@@ -840,20 +889,16 @@ class PeopleNode(Node):
         objects = []
         for kind, name in self.objects.items():
             for o in self.object_trackers[kind].update(found(kind), now):
-                objects.append({"name": name, "confidence": o["sure"],
-                                "degrees": round(self.angle(o["x"])), "meters": o["far"]})
-        for o in objects:
-            o.update(about=False, age=0.0)
+                objects.append(object_row(name, o["sure"], self.angle(o["x"]), o["exact"], False, o["age"]))
+        first = list(objects)           # what the first model says. The second one can correct it
         for e in (self.extras.results() if self.extras else []):
-            name, degrees = e["name"], round(self.angle((e["box"][0] + e["box"][2]) / 2 / SIZE[1]))
-            near = [k for k in objects if abs(k["degrees"] - degrees) <= 3 and k["age"] == 0]
-            objects = [k for k in objects
-                       if k not in near or k["name"] not in BETTER_NAME.get(name, ())]
+            name, bearing = e["name"], self.angle((e["box"][0] + e["box"][2]) / 2 / SIZE[1])
+            near = [k for k in objects if abs(k["bearing"] - bearing) <= 3 and any(k is f for f in first)]
+            objects = [k for k in objects if not any(k is x for x in near)
+                       or k["name"] not in BETTER_NAME.get(name, ())]
             if not any(k["name"] == name for k in near):
-                objects.append({"name": name, "confidence": round(e["sure"], 2), "degrees": degrees,
-                                "meters": None if e["far"] is None else round(e["far"], 1),
-                                "about": e["about"], "age": round(max(0.1, e["age"]), 1)})
-        self.object_pub.publish(String(data=json.dumps({"time": taken, "objects": objects})))
+                objects.append(object_row(name, e["sure"], bearing, e["far"], e["about"], max(0.01, e["age"])))
+        self.object_pub.publish(String(data=objects_message(taken, objects, self.source(), self.has_depth)))
         names = sorted(o["name"] for o in objects)
         if names != self.last_names:         # only print when something appears or leaves
             self.get_logger().info("Objects: " + (", ".join(
@@ -879,13 +924,18 @@ class PeopleNode(Node):
 
 def main(kind=PeopleNode):
     rclpy.init()
-    node = kind()
+    node = None
     try:
+        node = kind()
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        if rclpy.ok():      # after Ctrl + C, it can fail while sending its last message
+            raise
     finally:
-        node.cam.release()
+        if node is not None and node.cam is not None:
+            node.cam.release()
         cv2.destroyAllWindows()
 
 
