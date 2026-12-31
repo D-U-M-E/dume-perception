@@ -15,7 +15,7 @@ ours() {
   for pid in $(pgrep -u "$UID" -f "(start\.sh|_node\.py|freenect-glview)"); do
     [ "$pid" = "$$" ] || [ "$pid" = "$BASHPID" ] && continue
     [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$here" ] || continue
-    line=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    line=$(cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ')
     case "$line" in
       *python*people_node.py*|*python*back_node.py*|*python*voice_node.py*|*freenect-glview*) echo "$pid" ;;
       *bash*/start.sh*|*"bash start.sh"*) [ "$1" = all ] && [ "$(ps -o ppid= -p "$pid" | tr -d ' ')" != "$$" ] && echo "$pid" ;;
