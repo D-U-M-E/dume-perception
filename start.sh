@@ -46,7 +46,8 @@ keep_running() {
     wait "$child" && return
     [ $((SECONDS - began)) -gt 60 ] && wait_for=1
     echo "$1 crashed. Starting it again in $wait_for s..."
-    sleep "$wait_for"
+    sleep "$wait_for" & child=$!
+    wait "$child"
     wait_for=$((wait_for < 16 ? wait_for * 2 : 30))
   done
 }

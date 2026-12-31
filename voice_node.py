@@ -55,7 +55,10 @@ END = re.compile(r"(?: (?:please|now|for me|right now|thanks|thank you|okay|ok))
 AGAIN = re.compile(r" (?:go|take me|bring me|get me|drive) (?:to|into|in)\b")
 NOT_AN_ORDER = re.compile(r"\b(?:\w+n't|dont|do not|never|nevermind|not|stop|cancel|quit|no longer|avoid)\b")
 # "stop, dummy" and "forget it, dummy" count too. Programs that listen can cancel what they're doing
-CANCEL = re.compile(r"^(?:please )?(?:stop|cancel|halt|never ?mind|abort|forget it|wait|hold on|quit)\b")
+CANCEL = re.compile(r"\b(?:stop|cancel|halt|freeze|pause|never ?mind|abort|forget (?:it|that|about it)|wait|hold (?:on|up|it)"
+                    r"|quit|no longer|not now)\b"
+                    r"|\b(?:don't|dont|do not|never|no need to)(?: \w+){0,2}? (?:go|move|come|follow|find|look|locate|approach"
+                    r"|drive|turn|take|bring|start|bother|do (?:it|that))\b")
 LOOK_FOR = re.compile(r"^(?:please )?(?:find|look for|search for|where is|where's|where are)\b")
 UNFINISHED = re.compile(r"\b(?:go|take me|bring me|get me|drive|to|the|my|into|near|by)[\s,.]*$", re.I)
 
@@ -91,7 +94,11 @@ def find_name(text):
     called = NAME.search(text)
     if called:
         parts = [p.strip() for p in NAME.split(text)[1:]]      # the last thing said after the name
-        return True, next((p for p in reversed(parts) if p.strip(" ,.!?")), "")
+        order = next((p for p in reversed(parts) if p.strip(" ,.!?")), "")
+        before = text[:called.start()].strip()
+        if not order and CANCEL.search(clean(before)):         # "stop! hey dummy!"
+            order = before
+        return True, order
     last = NAME_LAST.search(text)           # "go to the kitchen, dummy"
     start = clean(text[:last.start()]) if last else ""
     if last and (understand(start)[0] != "unknown" or CANCEL.search(start) or LOOK_FOR.search(start)):
@@ -245,27 +252,28 @@ class VoiceNode(Node):
         called, order = find_name(text)
         if not called and began > self.awake_until:
             self.unfinished = ""
-            self.get_logger().info(f"Not for me: {text}")
+            self.get_logger().info("Heard something that wasn't for me.")     # nobody's business, so not in the log
             return
         if not called and self.unfinished:           # "go to the..." then "kitchen"
             order = f"{self.unfinished} {order}"
             sure = min(sure, self.unfinished_sure)
         late = time.monotonic() - ended
         if late > TOO_OLD and not CANCEL.search(clean(order)):      # a late "stop" still means stop
-            self.get_logger().warning(f"Threw away an old order ({late:.0f} seconds late): {text}")
+            self.get_logger().warning(f"Threw away an old order ({late:.0f} seconds late).")
             return
         action, place = understand(order)
         if not order or (action == "unknown" and UNFINISHED.search(order) and not NOT_AN_ORDER.search(clean(order))):
             self.unfinished, self.unfinished_sure = order.rstrip(" ,."), sure
             self.awake_until = ended + AWAKE_FOR
-            self.get_logger().info(f"Yes? I'm listening. {self.unfinished}".rstrip())
+            self.get_logger().info(f"Yes? I'm listening.")
             return
         self.unfinished, self.awake_until = "", -100.0
         spoken = self.get_clock().now().nanoseconds / 1e9 - late
         message = json.dumps({"time": round(spoken, 3), "action": action, "place": place,
                               "text": order, "confidence": sure})
         self.pub.publish(String(data=message))
-        self.get_logger().info(f"Sent: {message}  ({late:.1f}s)")
+        # print only shows it here. The logger would also keep it in a file
+        print(f"Heard: {order}  (sure: {sure}, {late:.1f} s)", flush=True)
 
 
 def main():
