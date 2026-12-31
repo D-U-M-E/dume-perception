@@ -86,6 +86,7 @@ BETTER_NAME = {"can": ("bottle", "cup", "vase"), "wheelchair": ("chair",),
                "toilet paper": ("cup", "bowl", "vase"), "paper towel": ("cup", "bottle", "vase")}
 # these look alike from far away, so it votes over several looks before choosing a name
 LOOK_ALIKE = {"can": 1.4, "cup": 1.0, "bottle": 1.0}    # how much each vote counts
+TALLEST_CAN = 0.18       # metres. A big energy drink is 17 cm. Anything longer is a bottle
 EASIER = {"can": 0.3, "toilet paper": 0.3}   # needs less proof, because it's hard to spot
 EXTRA_START, EXTRA_KEEP = 0.4, 0.25     # how sure it must be, to add and to keep something
 EXTRA_EVERY = 0.25      # seconds between looks
@@ -345,6 +346,14 @@ def small_distance(depth, box):
     return None, False
 
 
+def length(box, far):
+    """How long something really is in metres, standing up or lying down. None without a distance."""
+    if far is None:
+        return None
+    away = far * math.cos(math.radians(angle((box[0] + box[2]) / 2 / SIZE[1])))
+    return max(box[2] - box[0], box[3] - box[1]) * away / (ZOOM * SIZE[1])
+
+
 def merge_boxes(boxes, depth=None):
     """Drops extra boxes on the same person (like one on just an arm).
     boxes: list of (left, top, right, bottom, how sure)"""
@@ -599,6 +608,8 @@ class Extras:
             far, about = small_distance(depth, box)
             if name not in BIG_EXTRAS and (far is None or far > FAR):
                 continue
+            if name == "can" and (length(box, far) or 0) > TALLEST_CAN:
+                name = "bottle"
             # skip it if the first model already has a good name for this spot
             same_spot = [k for k, other in known if overlap(box, other) > 0.5]
             if any(k not in BETTER_NAME.get(name, ()) for k in same_spot):
@@ -847,7 +858,9 @@ class PeopleNode(Node):
             name, sure = e["name"], e["sure"]
             left, top, right, bottom = map(int, e["box"])
             cv2.rectangle(picture, (left, top), (right, bottom), (0, 200, 0), 2)
-            cv2.putText(picture, f"{name} {sure:.2f}", (left, max(14, top - 5)),
+            long = length(e["box"], e["far"]) if name in LOOK_ALIKE else None
+            size = f" {100 * long:.0f}cm" if long else ""
+            cv2.putText(picture, f"{name} {sure:.2f}{size}", (left, max(14, top - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2, cv2.LINE_AA)
         self.show(picture, depth, people, degrees)
 
